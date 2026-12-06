@@ -2,23 +2,24 @@ const {
   getSupabase,
   json,
   parseBody,
-  verifyFlutterwave,
   confirmPaymentAndDeliver
 } = require("./_books");
 
-// Called by books.html when the buyer returns from Flutterwave.
+const { getTransaction } = require("./_paddle");
+
+// Called by books.js after Paddle redirects the buyer back to the site.
+// The webhook normally does the work first, so this mostly reports status.
+// If the webhook is slow, it asks Paddle directly (never trusts the browser).
 exports.handler = async event => {
   if (event.httpMethod !== "POST") {
     return json(405, { error: "Method not allowed." });
   }
 
   try {
-    const { tx_ref, transaction_id } = parseBody(event);
+    const { tx_ref } = parseBody(event);
 
-    if (!tx_ref || !transaction_id) {
-      return json(400, {
-        error: "Missing payment reference or transaction ID."
-      });
+    if (!tx_ref) {
+      return json(400, { error: "Missing payment reference." });
     }
 
     const supabase = getSupabase();
@@ -37,8 +38,25 @@ exports.handler = async event => {
       return json(400, { error: "This order is no longer valid." });
     }
 
-    // Ask Flutterwave directly. Never trust the browser.
-    const payment = await verifyFlutterwave(transaction_id);
+    // Already paid and emailed (usually by the webhook).
+    if (order.status === "paid" && order.access_email_sent_at) {
+      return json(200, {
+        ok: true,
+        pending: false,
+        message: "Payment confirmed. Check your email for your ebook access link."
+      });
+    }
+
+    if (!order.paddle_transaction_id) {
+      return json(200, { ok: true, pending: true });
+    }
+
+    const payment = await getTransaction(order.paddle_transaction_id);
+
+    // Not paid yet: the frontend keeps polling.
+    if (payment.status !== "paid" && payment.status !== "completed") {
+      return json(200, { ok: true, pending: true });
+    }
 
     try {
       await confirmPaymentAndDeliver(supabase, order, payment);
@@ -72,6 +90,7 @@ exports.handler = async event => {
 
     return json(200, {
       ok: true,
+      pending: false,
       message: "Payment confirmed. Check your email for your ebook access link."
     });
 

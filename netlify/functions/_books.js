@@ -1,6 +1,7 @@
 
 const { createClient } = require("@supabase/supabase-js");
 const crypto = require("crypto");
+const { toMinorUnits } = require("./_paddle");
 
 const BOOKS = {
   "volume-1": {
@@ -204,56 +205,29 @@ async function sendAccessEmail(order) {
   return true;
 }
 
-async function verifyFlutterwave(transactionId) {
-  const secret = process.env.FLW_SECRET_KEY;
-
-  if (!secret) {
-    throw new Error("FLW_SECRET_KEY is missing.");
-  }
-
-  const response = await fetch(
-    `https://api.flutterwave.com/v3/transactions/${encodeURIComponent(transactionId)}/verify`,
-    {
-      method: "GET",
-      headers: {
-        Authorization: `Bearer ${secret}`,
-        "Content-Type": "application/json"
-      }
-    }
-  );
-
-  const result = await response.json();
-
-  if (!response.ok || result.status !== "success") {
-    console.error("Flutterwave verification failed:", result);
-    throw new Error("Flutterwave could not verify the transaction.");
-  }
-
-  return result.data;
-}
-
 function codedError(code, message) {
   const error = new Error(message);
   error.code = code;
   return error;
 }
 
-// Checks that Flutterwave's record matches our order exactly.
+// Checks that Paddle's transaction matches our order exactly.
+// `payment` is a Paddle transaction entity (from the webhook or GET /transactions/:id).
 function isPaymentValid(order, payment) {
-  const returnedEmail = String(payment.customer?.email || "")
-    .trim()
-    .toLowerCase();
+  const status = String(payment.status || "");
+  const subtotal = Number(payment.details?.totals?.subtotal);
 
   return (
-    payment.tx_ref === order.tx_ref &&
-    payment.status === "successful" &&
-    String(payment.currency).toUpperCase() === order.currency &&
-    Number(payment.amount) >= Number(order.amount) &&
-    (!returnedEmail || returnedEmail === order.email.toLowerCase())
+    payment.custom_data?.order_id === order.id &&
+    (status === "paid" || status === "completed") &&
+    String(payment.currency_code).toUpperCase() ===
+      String(order.currency).toUpperCase() &&
+    Number.isFinite(subtotal) &&
+    subtotal >= toMinorUnits(order.amount)
   );
 }
 
-// Shared by the return page (book-verify) and the webhook (book-webhook).
+// Shared by the return page (book-verify) and the webhook (paddle-webhook).
 // Safe to call many times and from both at once: the order is marked paid
 // once, and the access email is sent once.
 async function confirmPaymentAndDeliver(supabase, order, payment) {
@@ -262,8 +236,8 @@ async function confirmPaymentAndDeliver(supabase, order, payment) {
   }
 
   const sameTx = row =>
-    !row.flutterwave_transaction_id ||
-    String(row.flutterwave_transaction_id) === String(payment.id);
+    !row.paddle_transaction_id ||
+    String(row.paddle_transaction_id) === String(payment.id);
 
   if (!sameTx(order)) {
     throw codedError("DIFFERENT_PAYMENT", "Order has a different payment.");
@@ -274,7 +248,7 @@ async function confirmPaymentAndDeliver(supabase, order, payment) {
       .from("book_orders")
       .update({
         status: "paid",
-        flutterwave_transaction_id: String(payment.id),
+        paddle_transaction_id: String(payment.id),
         paid_at: new Date().toISOString()
       })
       .eq("id", order.id)
@@ -347,6 +321,5 @@ module.exports = {
   createAccessToken,
   verifyAccessToken,
   sendAccessEmail,
-  verifyFlutterwave,
   confirmPaymentAndDeliver
 };

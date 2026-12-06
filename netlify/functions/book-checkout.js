@@ -7,6 +7,7 @@ const {
 } = require("./_books");
 
 const crypto = require("crypto");
+const { getOrCreateCustomer, createTransaction } = require("./_paddle");
 
 exports.handler = async event => {
   if (event.httpMethod !== "POST") {
@@ -55,61 +56,52 @@ exports.handler = async event => {
       return json(500, { error: "Could not create your order." });
     }
 
-    const siteUrl = (
-      process.env.SITE_URL || "https://precifio.app"
-    ).replace(/\/$/, "");
+    try {
+      const customerId = await getOrCreateCustomer(customerEmail);
 
-    const paymentResponse = await fetch(
-      "https://api.flutterwave.com/v3/payments",
-      {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${process.env.FLW_SECRET_KEY}`,
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({
+      const transaction = await createTransaction({
+        customerId,
+        name: book.title,
+        description: `${book.title} - ${book.volume}`,
+        amount: book.price,
+        currency: book.currency,
+        taxCategory: "ebooks",
+        customData: {
+          kind: "book",
+          order_id: order.id,
           tx_ref: txRef,
-          amount: book.price,
-          currency: book.currency,
-          redirect_url: `${siteUrl}/books.html`,
-          customer: {
-            email: customerEmail
-          },
-          customizations: {
-            title: "Precifio Books",
-            description: `${book.title} - ${book.volume}`,
-            logo: `${siteUrl}/assets/logo.png`
-          },
-          meta: {
-            order_id: order.id,
-            book_id: bookId
-          }
-        })
-      }
-    );
+          book_id: bookId
+        }
+      });
 
-    const payment = await paymentResponse.json();
+      // Remember which Paddle transaction belongs to this order.
+      await supabase
+        .from("book_orders")
+        .update({ paddle_transaction_id: transaction.id })
+        .eq("id", order.id);
 
-    if (!paymentResponse.ok ||
-        payment.status !== "success" ||
-        !payment.data?.link) {
+      return json(200, {
+        ok: true,
+        transaction_id: transaction.id,
+        tx_ref: txRef,
+        client_token: process.env.PADDLE_CLIENT_TOKEN,
+        environment: process.env.PADDLE_ENV === "sandbox"
+          ? "sandbox"
+          : "production"
+      });
 
+    } catch (paddleError) {
       await supabase
         .from("book_orders")
         .update({ status: "failed" })
         .eq("id", order.id);
 
-      console.error("Flutterwave checkout error:", payment);
+      console.error("Paddle checkout error:", paddleError.paddle || paddleError);
 
       return json(502, {
         error: "Could not start payment. Please try again."
       });
     }
-
-    return json(200, {
-      ok: true,
-      checkout_url: payment.data.link
-    });
 
   } catch (error) {
     console.error("Book checkout error:", error);
